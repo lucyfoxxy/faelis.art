@@ -299,9 +299,29 @@ async function assertEmptyAlbumAllowed(indexPath, hasLocalImages = false) {
 }
 
 async function downloadBuffer(url) {
-  const response = await fetch(url, { headers: { 'x-api-key': KEY } });
-  if (!response.ok) throw new Error(`GET ${url} -> ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
+  const retryDelays = [1000, 3000, 10000];
+
+  for (let attempt = 0; ; attempt += 1) {
+    let status;
+    try {
+      const response = await fetch(url, { headers: { 'x-api-key': KEY } });
+      status = response.status;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`GET ${url} -> ${status}`);
+      }
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      // Retry connection failures, interrupted response bodies and temporary HTTP errors.
+      const retryable = status === undefined || (status >= 200 && status < 300) ||
+        status === 408 || status === 429 || status >= 500;
+      if (!retryable || attempt >= retryDelays.length) throw error;
+
+      const delay = retryDelays[attempt];
+      console.warn(`[download retry ${attempt + 1}/${retryDelays.length}] ${error.cause?.code ?? error.message}; waiting ${delay / 1000}s`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
