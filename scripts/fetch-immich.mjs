@@ -276,7 +276,12 @@ async function listAssets(albumId) {
     throw new Error(`Album ${albumId}: expected ${expected} assets, received ${all.length}`);
   }
 
-  return all;
+  // PSD originals are not supported by Sharp; exclude them only after validating the full album.
+  const images = all.filter((asset) => !/\.psd$/i.test(asset.originalFileName ?? ''));
+  const skipped = all.length - images.length;
+  if (skipped && !QUIET) console.log(`• Album ${albumId}: skipped ${skipped} PSD file(s)`);
+
+  return images;
 }
 
 async function assertEmptyAlbumAllowed(indexPath, hasLocalImages = false) {
