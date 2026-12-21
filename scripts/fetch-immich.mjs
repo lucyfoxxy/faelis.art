@@ -6,7 +6,7 @@ import 'dotenv/config';
 // ──────────────────────────────────────────────────────────────────────────────
 // Configuration ----------------------------------------------------------------
 
-const { target: TARGET, quiet: QUIET } = parseCliArgs(process.argv.slice(2));
+const { target: TARGET, quiet: QUIET, allowEmpty: ALLOW_EMPTY } = parseCliArgs(process.argv.slice(2));
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -139,28 +139,15 @@ async function processAlbum({
   const albumAssets = assets ?? (await listAssets(albumId));
   const totalAlbum = albumAssets.length;
 
-  const removed = await pruneRemovedFiles(outDir, albumAssets.map((asset) => asset.id));
-  if (removed) {
-    console.log(`• ${slug}: removed ${removed} stale file(s)`);
+  if (totalAlbum === 0) {
+    const hasLocalImages = (await fs.readdir(outDir)).some((file) => /^(?:thumb|full)-.+\.webp$/.test(file));
+    await assertEmptyAlbumAllowed(path.join(paths.albumData, `${slug}.json`), hasLocalImages);
   }
 
     barsUpdate({ slug, albumCurrent: 0, albumTotal: totalAlbum, allCurrent: counters.processedAll, allTotal: counters.grandTotal });
 
 
   const items = [];
-
-  if (totalAlbum === 0) {
-
-    await writeAlbumIndex({
-      albumData: paths.albumData,
-      slug,
-      items
-    });
-
-    if(!QUIET){ console.log(`✓ ${slug}: 0/0 Dateien verarbeitet`); }
-
-    return { slug };
-  }
 
   for (let i = 0; i < totalAlbum; i += 1) {
     const asset = albumAssets[i];
@@ -181,7 +168,7 @@ async function processAlbum({
         height: asset.exifInfo?.exifImageHeight ?? null
       });
     } catch (error) {
-      console.warn(`[asset fail] ${slug}/${asset.id}:`, error.message);
+      throw new Error(`[asset fail] ${slug}/${asset.id}: ${error.message}`, { cause: error });
     }
 
     counters.processedAll += 1;
@@ -198,6 +185,9 @@ async function processAlbum({
     items
   });
   
+
+  const removed = await pruneRemovedFiles(outDir, albumAssets.map((asset) => asset.id));
+  if (removed) console.log(`• ${slug}: removed ${removed} stale file(s)`);
 
   if(!QUIET){ console.log(`\n\n✓ ${slug}: ${items.length}/${totalAlbum} Dateien verarbeitet`); }
 
@@ -217,26 +207,90 @@ async function writeAlbumIndex({ albumData, slug, items }) {
 // ──────────────────────────────────────────────────────────────────────────────
 // API helpers ------------------------------------------------------------------
 
-async function fetchAlbum(albumId, page = 1, size = 500) {
-  const url = `${BASE}/api/albums/${albumId}?withAssets=true&assetPagination[page]=${page}&assetPagination[size]=${size}`;
-  const response = await fetch(url, { headers: { 'x-api-key': KEY } });
-  if (!response.ok) throw new Error(`ALBUM ${response.status}`);
+async function fetchAlbumInfo(albumId) {
+  const response = await fetch(`${BASE}/api/albums/${albumId}`, {
+    headers: { 'x-api-key': KEY }
+  });
+  if (!response.ok) throw new Error(`ALBUM INFO ${albumId} → ${response.status}`);
   return response.json();
 }
 
 async function listAssets(albumId) {
-  const all = [];
-  let page = 1;
-  for (;;) {
-    const data = await fetchAlbum(albumId, page, 500);
-    const items = Array.isArray(data.assets) ? data.assets : [];
-    all.push(...items);
-    const totalItems =
-      data.assetsPagination?.totalItems ?? data.totalItems ?? null;
-    if (!totalItems || all.length >= totalItems || items.length === 0) break;
-    page += 1;
+  const album = await fetchAlbumInfo(albumId);
+  const expected = album?.assetCount;
+  if (album?.id !== albumId || !Number.isSafeInteger(expected) || expected < 0) {
+    throw new Error(`Invalid album metadata for ${albumId}`);
   }
+
+  const all = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let cursor;
+
+  for (;;) {
+    const response = await fetch(`${BASE}/api/search/metadata`, {
+      method: 'POST',
+      headers: { 'x-api-key': KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filter: {
+          albumIds: { any: [albumId] },
+          visibility: { in: ['timeline', 'archive'] }
+        },
+        orderBy: { field: 'fileCreatedAt', direction: album.order === 'asc' ? 'asc' : 'desc' },
+        size: 500,
+        withExif: true,
+        cursor
+      })
+    });
+
+    if (!response.ok) throw new Error(`ALBUM ASSETS ${albumId} → ${response.status}`);
+
+    const data = (await response.json())?.assets;
+    if (!Array.isArray(data?.items) || data.count !== data.items.length ||
+        (data.nextCursor !== null && (typeof data.nextCursor !== 'string' || !data.nextCursor))) {
+      throw new Error(`Invalid asset response for album ${albumId}`);
+    }
+
+    for (const asset of data.items) {
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(asset?.id ?? '') ||
+          seenIds.has(asset.id)) {
+        throw new Error(`Invalid or duplicate asset ID for album ${albumId}`);
+      }
+      seenIds.add(asset.id);
+      all.push(asset);
+    }
+
+    if (all.length > expected) {
+      throw new Error(`Album ${albumId}: received more than ${expected} assets`);
+    }
+
+    if (data.nextCursor === null) break;
+    if (!data.items.length || seenCursors.has(data.nextCursor)) {
+      throw new Error(`Invalid pagination for album ${albumId}`);
+    }
+    seenCursors.add(data.nextCursor);
+    cursor = data.nextCursor;
+  }
+
+  if (all.length !== expected) {
+    throw new Error(`Album ${albumId}: expected ${expected} assets, received ${all.length}`);
+  }
+
   return all;
+}
+
+async function assertEmptyAlbumAllowed(indexPath, hasLocalImages = false) {
+  if (ALLOW_EMPTY) return;
+  let previous;
+  try {
+    previous = JSON.parse(await fs.readFile(indexPath, 'utf-8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  if (hasLocalImages || previous?.count > 0 || previous?.items?.length > 0) {
+    throw new Error(`Refusing to clear existing gallery ${indexPath}. If the album is intentionally empty, rerun with --allow-empty.`);
+  }
 }
 
 async function downloadBuffer(url) {
@@ -335,9 +389,10 @@ async function exists(filePath) {
 // CLI / utility helpers --------------------------------------------------------
 
 function parseCliArgs(argv) {
-  const args = { target: 'dev', quiet: false };
+  const args = { target: 'dev', quiet: false, allowEmpty: false };
   for (const entry of argv) {
     if (entry === '--quiet') args.quiet = true;
+    else if (entry === '--allow-empty') args.allowEmpty = true;
     else if (entry.startsWith('--target=')) {
       args.target = entry.split('=')[1]?.toLowerCase() ?? args.target;
     }
